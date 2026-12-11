@@ -15,12 +15,20 @@ const {
   StringSelectMenuOptionBuilder,
 } = require('discord.js');
 const {
+  countLuckyRolls,
+  depositTradeCopies,
   getAvailableRarities,
   getCatalogView,
+  getRarityTradeValues,
   getSummonView,
   getSummonableItem,
+  getTradeView,
   loadAnimatronics,
+  loadCosmetics,
+  purchaseCosmetic,
+  redeemTradeOffer,
   rollForUser,
+  roundLuck,
 } = require('./rng');
 
 const REROLL_BUTTON_ID = 'rng_reroll';
@@ -32,15 +40,26 @@ const SUMMON_RARITY_PREFIX = 'summon_rarity';
 const SUMMON_NAV_PREFIX = 'summon_nav';
 const SUMMON_PAGE_PREFIX = 'summon_page';
 const SUMMON_CAST_PREFIX = 'summon_cast';
+const TRADE_ITEM_PREFIX = 'trade_item';
+const TRADE_QTY_PREFIX = 'trade_qty';
+const TRADE_BUY_PREFIX = 'trade_buy';
+const TRADE_COSMETIC_PREFIX = 'trade_cosmetic';
 
 const LUCKY_EMBED_COLOR = 0xf1c40f;
 const LIST_EMBED_COLOR = 0x5865f2;
 const SUMMON_PICKER_COLOR = 0x9b59b6;
+const TRADE_EMBED_COLOR = 0x1abc9c;
 
 const FILTER_LABELS = {
   all: 'Disponíveis',
   owned: 'Possuídas',
   missing: 'Faltam coletar',
+};
+
+const RARITY_BUTTON_STYLES = {
+  Comum: ButtonStyle.Secondary,
+  Incomum: ButtonStyle.Success,
+  Raro: ButtonStyle.Primary,
 };
 
 const token = process.env.DISCORD_TOKEN;
@@ -55,8 +74,18 @@ if (animatronicsPool.length === 0) {
   process.exit(1);
 }
 
+const cosmeticsPool = loadCosmetics();
+if (cosmeticsPool.length === 0) {
+  console.warn('Aviso: Nenhum cosmético encontrado em FNIA_Icons/Cosmetic.');
+}
+
 const userRollCounts = new Map();
 const userCollections = new Map();
+const userTradePoints = new Map();
+const userLuckyRolls = new Map();
+const userCosmetics = new Map();
+
+const poolIndexById = new Map(animatronicsPool.map((item, index) => [item.id, index]));
 
 const rollCommand = new SlashCommandBuilder()
   .setName('roll')
@@ -70,13 +99,26 @@ const summonCommand = new SlashCommandBuilder()
   .setName('summon')
   .setDescription('Abre uma interface para navegar por raridades e exibir uma animatronic sua!');
 
-const commandsPayload = [rollCommand.toJSON(), listCommand.toJSON(), summonCommand.toJSON()];
+const tradeCommand = new SlashCommandBuilder()
+  .setName('trade')
+  .setDescription('Troca cópias repetidas por Lucky Rolls garantidos com multiplicador.');
+
+const commandsPayload = [
+  rollCommand.toJSON(),
+  listCommand.toJSON(),
+  summonCommand.toJSON(),
+  tradeCommand.toJSON(),
+];
 
 /**
  * Monta o texto do rodapé indicando o progresso até o próximo giro 2x Lucky.
  */
 function buildRollFooter(username, result) {
   const progress = `Giro ${result.cyclePosition}/${result.cycleLength}`;
+
+  if (result.usedLuckyRoll) {
+    return `Rolado por ${username} • ${progress} • 🍀 Lucky Roll de troca ${result.luck}x consumido`;
+  }
 
   if (result.isLuckyRoll) {
     return `Rolado por ${username} • ${progress} (2x Lucky!) • Próximo volta para 1x`;
@@ -90,10 +132,43 @@ function buildRollFooter(username, result) {
 }
 
 /**
+ * Descreve a origem do multiplicador de Lucky aplicado no giro.
+ * Ex.: "2.6x (2x do 10º giro + 0.6x de cosméticos)"
+ */
+function formatRollLuckValue(result) {
+  const cosmeticLuck = result.cosmeticLuck ?? 0;
+  const sources = [];
+
+  if (result.usedLuckyRoll || result.isLuckyRoll) {
+    const sourceLuck = roundLuck(result.luck - cosmeticLuck);
+    sources.push(
+      result.usedLuckyRoll ? `${sourceLuck}x Lucky Roll de troca` : `${sourceLuck}x do 10º giro`
+    );
+  } else {
+    sources.push('1x base');
+  }
+
+  if (cosmeticLuck > 0) {
+    sources.push(`${cosmeticLuck}x de cosméticos`);
+  }
+
+  return sources.length > 1 ? `${result.luck}x (${sources.join(' + ')})` : `${result.luck}x`;
+}
+
+/**
  * Monta a resposta (embed + anexo + botão) para um sorteio.
  */
 function buildRollResponse(user) {
-  const result = rollForUser(user.id, animatronicsPool, userRollCounts, Math.random, userCollections);
+  const result = rollForUser(
+    user.id,
+    animatronicsPool,
+    userRollCounts,
+    Math.random,
+    userCollections,
+    userLuckyRolls,
+    cosmeticsPool,
+    userCosmetics
+  );
   const attachment = new AttachmentBuilder(result.filePath, {
     name: result.attachmentName,
   });
@@ -102,21 +177,30 @@ function buildRollResponse(user) {
     ? '✨ **Nova na sua coleção!**'
     : `📦 Na coleção: **${result.collectionCount}x**`;
 
+  const isBoosted = result.luck > 1;
+  const guardedLuckyRolls = countLuckyRolls(userLuckyRolls, user.id);
+  const footerText = buildRollFooter(user.username, result);
+
   const embed = new EmbedBuilder()
-    .setTitle(result.isLuckyRoll ? `✨ 🎲 ${result.name}` : `🎲 ${result.name}`)
+    .setTitle(isBoosted ? `✨ 🎲 ${result.name}` : `🎲 ${result.name}`)
     .setDescription(collectionStatus)
-    .setColor(result.isLuckyRoll ? LUCKY_EMBED_COLOR : result.color)
+    .setColor(isBoosted ? LUCKY_EMBED_COLOR : result.color)
     .addFields(
       { name: 'Raridade', value: result.rarity, inline: true },
       { name: 'Chance', value: `1 em ${result.oneIn} (${result.chancePercent}%)`, inline: true },
       {
         name: '🍀 Lucky',
-        value: result.isLuckyRoll ? `${result.luck}x (Bônus de 10º giro!)` : `${result.luck}x`,
+        value: formatRollLuckValue(result),
         inline: true,
       }
     )
     .setImage(`attachment://${result.attachmentName}`)
-    .setFooter({ text: buildRollFooter(user.username, result) })
+    .setFooter({
+      text:
+        guardedLuckyRolls > 0
+          ? `${footerText} • 🍀 ${guardedLuckyRolls} Lucky Roll(s) guardado(s)`
+          : footerText,
+    })
     .setTimestamp();
 
   const row = new ActionRowBuilder().addComponents(
@@ -342,7 +426,7 @@ function buildSummonInterfaceResponse(user, state = {}) {
           .setCustomId(`${SUMMON_CAST_PREFIX}|${user.id}|${item.poolIndex}`)
           .setLabel(item.name)
           .setEmoji('🌟')
-          .setStyle(item.rarity === 'Incomum' ? ButtonStyle.Success : ButtonStyle.Primary)
+          .setStyle(RARITY_BUTTON_STYLES[item.rarity] ?? ButtonStyle.Secondary)
       )
     );
     components.push(summonButtonsRow);
@@ -397,6 +481,337 @@ function buildSummonResponse(user, item) {
 
 async function registerGuildCommands(guild) {
   await guild.commands.set(commandsPayload);
+}
+
+/**
+ * Presets de quantidade exibidos na troca de cópias.
+ */
+const TRADE_QTY_PRESETS = [1, 5, 10];
+
+/**
+ * Monta o texto com o estoque de Lucky Rolls guardados.
+ */
+function formatLuckyRollStock(stock) {
+  if (stock.length === 0) {
+    return '*nenhum*';
+  }
+
+  return stock.map((token) => `\`${token.luck}x\` ×${token.rolls}`).join(' • ');
+}
+
+/**
+ * Monta a interface interativa de /trade: entrega de cópias e compra de Lucky Rolls.
+ */
+function buildTradeResponse(user, state = {}) {
+  const view = getTradeView(
+    user.id,
+    animatronicsPool,
+    userCollections,
+    userTradePoints,
+    userLuckyRolls,
+    { poolIndex: state.poolIndex ?? null, cosmeticsPool, userCosmetics }
+  );
+
+  const rarityValues = getRarityTradeValues()
+    .map((entry) => `${entry.rarity} \`${entry.value} pt${entry.value > 1 ? 's' : ''}\``)
+    .join(' • ');
+
+  const cosmeticLines =
+    view.cosmetics.length > 0
+      ? view.cosmetics.map((cosmetic) => {
+          const bonus = `\`+${cosmetic.luckBonus}x\``;
+          if (cosmetic.owned) {
+            return `🩷 **${cosmetic.name}** — ${bonus} • **adquirido**`;
+          }
+          const price = cosmetic.affordable
+            ? `**${cosmetic.cost} pts** ✅`
+            : `**${cosmetic.cost} pts** 🔒 *(faltam ${cosmetic.missingPoints})*`;
+          return `🛒 **${cosmetic.name}** — ${bonus} • ${price}`;
+        })
+      : ['*Nenhum cosmético encontrado em `FNIA_Icons/Cosmetic`.*'];
+
+  const tradableLines =
+    view.tradeable.length > 0
+      ? view.tradeable.map(
+          (item) =>
+            `🔹 **${item.name}** — \`${item.rarity}\` • extras: **${item.tradable}** • vale **${item.tradableValue} pts**`
+        )
+      : ['*Você ainda não tem cópias repetidas. Duplicatas de `/roll` podem ser entregues aqui.*'];
+
+  const offerLines = view.offers.map((offer) => {
+    const rollLabel = offer.rolls > 1 ? `${offer.rolls} Lucky Rolls` : '1 Lucky Roll';
+    return `${offer.affordable ? '✅' : '🔒'} \`${offer.cost} pts\` → **${rollLabel} ${offer.luck}x**`;
+  });
+
+  const description = [
+    ...(state.notice ? [state.notice, ''] : []),
+    `**Pontos de troca:** ${view.points} 🔹`,
+    `**Lucky permanente (cosméticos):** +${view.cosmeticLuckBonus}x → \`${roundLuck(1 + view.cosmeticLuckBonus)}x\` base`,
+    `**Lucky Rolls guardados:** ${formatLuckyRollStock(view.stock)}`,
+    '',
+    `Valor por cópia entregue: ${rarityValues}`,
+    '',
+    '**Cosméticos** (permanentes, o bônus de cada um se soma)',
+    ...cosmeticLines,
+    '',
+    '**Cópias repetidas disponíveis**',
+    ...tradableLines,
+    '',
+    '**Trocas de Lucky Rolls**',
+    ...offerLines,
+  ];
+
+  const embed = new EmbedBuilder()
+    .setTitle('🔁 Central de Trocas')
+    .setColor(TRADE_EMBED_COLOR)
+    .setDescription(description.join('\n'))
+    .setFooter({
+      text: `${user.username} • Cosméticos dão Lucky permanente • Você sempre mantém 1 cópia de cada animatronic`,
+    });
+
+  const components = [];
+
+  if (view.tradeable.length > 0) {
+    components.push(
+      new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId(`${TRADE_ITEM_PREFIX}|${user.id}`)
+          .setPlaceholder('Escolha uma animatronic para entregar cópias extras')
+          .addOptions(
+            view.tradeable.slice(0, 25).map((item) =>
+              new StringSelectMenuOptionBuilder()
+                .setLabel(item.name)
+                .setDescription(
+                  `${item.rarity} • extras: ${item.tradable} • ${item.copyValue} pt por cópia`
+                )
+                .setValue(String(poolIndexById.get(item.id)))
+                .setDefault(view.selected?.id === item.id)
+            )
+          )
+      )
+    );
+  }
+
+  if (view.selected) {
+    const quantities = [
+      ...new Set([
+        ...TRADE_QTY_PRESETS.filter((quantity) => quantity < view.selected.tradable),
+        view.selected.tradable,
+      ]),
+    ];
+
+    components.push(
+      new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId(`${TRADE_QTY_PREFIX}|${user.id}|${view.selectedPoolIndex}`)
+          .setPlaceholder(`Quantas cópias de ${view.selected.name} entregar?`)
+          .addOptions(
+            quantities.map((quantity) =>
+              new StringSelectMenuOptionBuilder()
+                .setLabel(
+                  quantity === view.selected.tradable
+                    ? `x${quantity} (todas as extras)`
+                    : `x${quantity}`
+                )
+                .setDescription(`Rende ${quantity * view.selected.copyValue} pts`)
+                .setValue(String(quantity))
+            )
+          )
+      )
+    );
+  }
+
+  if (view.cosmetics.length > 0) {
+    components.push(
+      new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId(`${TRADE_COSMETIC_PREFIX}|${user.id}`)
+          .setPlaceholder('Comprar cosméticos (Lucky permanente)')
+          .addOptions(
+            view.cosmetics.slice(0, 25).map((cosmetic) =>
+              new StringSelectMenuOptionBuilder()
+                .setLabel(
+                  `${cosmetic.name} • +${cosmetic.luckBonus}x${cosmetic.owned ? ' (adquirido)' : ''}`
+                )
+                .setDescription(
+                  cosmetic.owned
+                    ? 'Você já possui este cosmético'
+                    : cosmetic.affordable
+                      ? `${cosmetic.cost} pts • disponível agora`
+                      : `${cosmetic.cost} pts • faltam ${cosmetic.missingPoints} pts`
+                )
+                .setValue(cosmetic.id)
+            )
+          )
+      )
+    );
+  }
+
+  components.push(
+    new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId(`${TRADE_BUY_PREFIX}|${user.id}|${view.selectedPoolIndex ?? '-'}`)
+        .setPlaceholder('Comprar Lucky Rolls com seus pontos')
+        .addOptions(
+          view.offers.map((offer) =>
+            new StringSelectMenuOptionBuilder()
+              .setLabel(`${offer.rolls}x Lucky Roll ${offer.luck}x`)
+              .setDescription(
+                offer.affordable
+                  ? `${offer.cost} pts • disponível agora`
+                  : `${offer.cost} pts • faltam ${offer.missingPoints} pts`
+              )
+              .setValue(offer.id)
+          )
+        )
+    )
+  );
+
+  return {
+    embeds: [embed],
+    components,
+  };
+}
+
+async function handleTradeCommand(interaction) {
+  await interaction.reply({
+    ...buildTradeResponse(interaction.user),
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
+/**
+ * Monta o card de revelação de um cosmético recém-comprado.
+ */
+function buildCosmeticResponse(user, cosmetic, totalLuckBonus) {
+  const attachment = new AttachmentBuilder(cosmetic.filePath, {
+    name: cosmetic.attachmentName,
+  });
+
+  const embed = new EmbedBuilder()
+    .setAuthor({
+      name: `${user.username} desbloqueou um cosmético!`,
+      iconURL: user.displayAvatarURL(),
+    })
+    .setTitle(`🩷 ${cosmetic.name}`)
+    .setColor(cosmetic.color)
+    .setDescription(cosmetic.description)
+    .addFields(
+      { name: 'Bônus do cosmético', value: `+${cosmetic.luckBonus}x`, inline: true },
+      { name: 'Lucky permanente', value: `${roundLuck(1 + totalLuckBonus)}x`, inline: true }
+    )
+    .setImage(`attachment://${cosmetic.attachmentName}`)
+    .setFooter({ text: 'Cosmético permanente • O bônus de cada cosmético se soma' })
+    .setTimestamp();
+
+  return {
+    embeds: [embed],
+    files: [attachment],
+  };
+}
+
+async function handleTradeComponent(interaction) {
+  const [prefix, ownerId, arg1] = interaction.customId.split('|');
+
+  if (interaction.user.id !== ownerId) {
+    await interaction.reply({
+      content:
+        'Apenas quem abriu a central de trocas pode interagir com ela. Use `/trade` para abrir a sua!',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  const selectedPoolIndex = Number.parseInt(arg1, 10);
+  const candidate = Number.isInteger(selectedPoolIndex) ? animatronicsPool[selectedPoolIndex] : null;
+  const keepPoolIndex = candidate ? selectedPoolIndex : null;
+
+  if (prefix === TRADE_ITEM_PREFIX && interaction.isStringSelectMenu()) {
+    await interaction.update(
+      buildTradeResponse(interaction.user, {
+        poolIndex: Number.parseInt(interaction.values[0], 10),
+      })
+    );
+    return;
+  }
+
+  if (prefix === TRADE_QTY_PREFIX && interaction.isStringSelectMenu()) {
+    const result = depositTradeCopies(
+      interaction.user.id,
+      candidate?.id,
+      Number.parseInt(interaction.values[0], 10),
+      animatronicsPool,
+      userCollections,
+      userTradePoints
+    );
+
+    let notice;
+    if (result.ok) {
+      notice = `✅ Você entregou **${result.quantity}x ${result.item.name}** e ganhou **${result.pointsGained} pts** (total: **${result.totalPoints}**).`;
+    } else if (result.reason === 'not-enough-copies') {
+      notice = `⚠️ Você só pode entregar até **${result.tradable}** cópia(s) extra(s) dessa animatronic.`;
+    } else {
+      notice = '⚠️ Não foi possível concluir a troca. Reabra a interface com `/trade`.';
+    }
+
+    await interaction.update(buildTradeResponse(interaction.user, { poolIndex: keepPoolIndex, notice }));
+    return;
+  }
+
+  if (prefix === TRADE_COSMETIC_PREFIX && interaction.isStringSelectMenu()) {
+    const result = purchaseCosmetic(
+      interaction.user.id,
+      interaction.values[0],
+      cosmeticsPool,
+      userTradePoints,
+      userCosmetics
+    );
+
+    let notice;
+    if (result.ok) {
+      notice = `🛒 Você comprou **${result.cosmetic.name}** (+${result.cosmetic.luckBonus}x de Lucky permanente) por **${result.cosmetic.cost} pts**! Lucky permanente total: **${roundLuck(1 + result.luckBonus)}x** (restam **${result.remainingPoints} pts**).`;
+    } else if (result.reason === 'already-owned') {
+      notice = `⚠️ Você já possui **${result.cosmetic.name}**.`;
+    } else if (result.reason === 'not-enough-points') {
+      notice = `⚠️ Faltam **${result.missingPoints} pts** para comprar **${result.cosmetic.name}**.`;
+    } else {
+      notice = '⚠️ Esse cosmético não está disponível. Reabra a interface com `/trade`.';
+    }
+
+    await interaction.update(buildTradeResponse(interaction.user, { poolIndex: keepPoolIndex, notice }));
+
+    if (result.ok) {
+      await interaction
+        .followUp({
+          ...buildCosmeticResponse(interaction.user, result.cosmetic, result.luckBonus),
+          flags: MessageFlags.Ephemeral,
+        })
+        .catch(() => {});
+    }
+    return;
+  }
+
+  if (prefix === TRADE_BUY_PREFIX && interaction.isStringSelectMenu()) {
+    const result = redeemTradeOffer(
+      interaction.user.id,
+      interaction.values[0],
+      userTradePoints,
+      userLuckyRolls
+    );
+
+    let notice;
+    if (result.ok) {
+      const { offer } = result;
+      const rollLabel = offer.rolls > 1 ? `${offer.rolls} Lucky Rolls` : '1 Lucky Roll';
+      notice = `🍀 Você trocou **${offer.cost} pts** por **${rollLabel} ${offer.luck}x**! Serão usados automaticamente nos seus próximos \`/roll\` (restam **${result.remainingPoints} pts**).`;
+    } else if (result.reason === 'not-enough-points') {
+      notice = `⚠️ Faltam **${result.missingPoints} pts** para essa troca.`;
+    } else {
+      notice = '⚠️ Essa troca não está mais disponível. Reabra a interface com `/trade`.';
+    }
+
+    await interaction.update(buildTradeResponse(interaction.user, { poolIndex: keepPoolIndex, notice }));
+  }
 }
 
 async function handleSummonCommand(interaction) {
@@ -516,10 +931,17 @@ client.once(Events.ClientReady, async (readyClient) => {
     .join(' | ');
   console.log(`Animatronics carregadas (${animatronicsPool.length} — ${rarityBreakdown})`);
 
+  if (cosmeticsPool.length > 0) {
+    const cosmeticBreakdown = cosmeticsPool
+      .map((cosmetic) => `${cosmetic.name}: +${cosmetic.luckBonus}x (${cosmetic.cost} pts)`)
+      .join(' | ');
+    console.log(`Cosméticos carregados (${cosmeticsPool.length} — ${cosmeticBreakdown})`);
+  }
+
   for (const guild of readyClient.guilds.cache.values()) {
     try {
       await registerGuildCommands(guild);
-      console.log(`Comandos /roll, /lista e /summon registrados no servidor: ${guild.name}`);
+      console.log(`Comandos /roll, /lista, /summon e /trade registrados no servidor: ${guild.name}`);
     } catch (error) {
       console.error(`Falha ao registrar comandos em ${guild.name}:`, error);
     }
@@ -529,7 +951,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 client.on(Events.GuildCreate, async (guild) => {
   try {
     await registerGuildCommands(guild);
-    console.log(`Comandos /roll, /lista e /summon registrados no novo servidor: ${guild.name}`);
+    console.log(`Comandos /roll, /lista, /summon e /trade registrados no novo servidor: ${guild.name}`);
   } catch (error) {
     console.error(`Falha ao registrar comandos em ${guild.name}:`, error);
   }
@@ -552,6 +974,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await handleSummonCommand(interaction);
         return;
       }
+
+      if (interaction.commandName === 'trade') {
+        await handleTradeCommand(interaction);
+        return;
+      }
     }
 
     if (interaction.isButton() && interaction.customId === REROLL_BUTTON_ID) {
@@ -564,6 +991,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
       interaction.customId.startsWith('summon_')
     ) {
       await handleSummonComponent(interaction);
+      return;
+    }
+
+    if (
+      (interaction.isButton() || interaction.isStringSelectMenu()) &&
+      interaction.customId.startsWith('trade_')
+    ) {
+      await handleTradeComponent(interaction);
       return;
     }
 
