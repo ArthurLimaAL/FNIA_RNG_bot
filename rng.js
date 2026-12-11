@@ -4,6 +4,7 @@ const path = require('node:path');
 const ICONS_DIR = path.join(__dirname, 'FNIA_Icons');
 const COMMON_ICONS_DIR = path.join(ICONS_DIR, 'Comum');
 const COSMETICS_DIR = path.join(ICONS_DIR, 'Cosmetic');
+const INFO_ICONS_DIR = path.join(ICONS_DIR, 'Icon_Info');
 const IMAGE_EXTENSIONS = new Set(['.webp', '.png', '.jpg', '.jpeg', '.gif']);
 
 const LUCKY_INTERVAL = 10;
@@ -206,6 +207,21 @@ function loadCosmetics(cosmeticsDir = COSMETICS_DIR) {
       attachmentName: rawFileName.replace(/\s+/g, '_'),
     };
   });
+}
+
+/**
+ * Carrega a imagem de apresentação de FNIA_Icons/Icon_Info usada em /sobre.
+ */
+function loadInfoImage(iconInfoDir = INFO_ICONS_DIR) {
+  const [filePath] = collectImageFiles(iconInfoDir);
+  if (!filePath) {
+    return null;
+  }
+
+  return {
+    filePath,
+    attachmentName: path.basename(filePath).replace(/\s+/g, '_'),
+  };
 }
 
 /**
@@ -791,6 +807,7 @@ module.exports = {
   DEFAULT_COSMETIC_LUCK,
   DEFAULT_PAGE_SIZE,
   ICONS_DIR,
+  INFO_ICONS_DIR,
   LUCKY_INTERVAL,
   RARITY_CONFIGS,
   TRADE_OFFERS,
@@ -814,6 +831,7 @@ module.exports = {
   loadAnimatronics,
   loadCommonAnimatronics,
   loadCosmetics,
+  loadInfoImage,
   purchaseCosmetic,
   recordUserRoll,
   redeemTradeOffer,

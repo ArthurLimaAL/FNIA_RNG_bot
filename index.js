@@ -15,6 +15,10 @@ const {
   StringSelectMenuOptionBuilder,
 } = require('discord.js');
 const {
+  BONUS_LUCK,
+  LUCKY_INTERVAL,
+  RARITY_CONFIGS,
+  TRADE_OFFERS,
   countLuckyRolls,
   depositTradeCopies,
   getAvailableRarities,
@@ -25,6 +29,7 @@ const {
   getTradeView,
   loadAnimatronics,
   loadCosmetics,
+  loadInfoImage,
   purchaseCosmetic,
   redeemTradeOffer,
   rollForUser,
@@ -44,11 +49,13 @@ const TRADE_ITEM_PREFIX = 'trade_item';
 const TRADE_QTY_PREFIX = 'trade_qty';
 const TRADE_BUY_PREFIX = 'trade_buy';
 const TRADE_COSMETIC_PREFIX = 'trade_cosmetic';
+const ABOUT_NAV_PREFIX = 'sobre_nav';
 
 const LUCKY_EMBED_COLOR = 0xf1c40f;
 const LIST_EMBED_COLOR = 0x5865f2;
 const SUMMON_PICKER_COLOR = 0x9b59b6;
 const TRADE_EMBED_COLOR = 0x1abc9c;
+const ABOUT_EMBED_COLOR = 0x4b7bec;
 
 const FILTER_LABELS = {
   all: 'Disponíveis',
@@ -79,6 +86,11 @@ if (cosmeticsPool.length === 0) {
   console.warn('Aviso: Nenhum cosmético encontrado em FNIA_Icons/Cosmetic.');
 }
 
+const infoImage = loadInfoImage();
+if (!infoImage) {
+  console.warn('Aviso: Nenhuma imagem encontrada em FNIA_Icons/Icon_Info.');
+}
+
 const userRollCounts = new Map();
 const userCollections = new Map();
 const userTradePoints = new Map();
@@ -103,11 +115,16 @@ const tradeCommand = new SlashCommandBuilder()
   .setName('trade')
   .setDescription('Troca cópias repetidas por Lucky Rolls garantidos com multiplicador.');
 
+const aboutCommand = new SlashCommandBuilder()
+  .setName('sobre')
+  .setDescription('Explica o que é o FNIA RNG e como funcionam as raridades, o Lucky e as trocas.');
+
 const commandsPayload = [
   rollCommand.toJSON(),
   listCommand.toJSON(),
   summonCommand.toJSON(),
   tradeCommand.toJSON(),
+  aboutCommand.toJSON(),
 ];
 
 /**
@@ -177,7 +194,9 @@ function buildRollResponse(user) {
     ? '✨ **Nova na sua coleção!**'
     : `📦 Na coleção: **${result.collectionCount}x**`;
 
-  const isBoosted = result.luck > 1;
+  // O destaque amarelo com estrela é reservado a eventos de sorte (10º giro ou Lucky Roll de troca).
+  // O bônus permanente dos cosméticos não altera a cor da raridade.
+  const isBoosted = result.isLuckyRoll || result.usedLuckyRoll;
   const guardedLuckyRolls = countLuckyRolls(userLuckyRolls, user.id);
   const footerText = buildRollFooter(user.username, result);
 
@@ -814,6 +833,260 @@ async function handleTradeComponent(interaction) {
   }
 }
 
+/**
+ * Seções navegáveis do /sobre.
+ */
+const ABOUT_SECTIONS = [
+  { id: 'geral', label: 'Visão geral', emoji: 'ℹ️' },
+  { id: 'raridades', label: 'Raridades', emoji: '🎨' },
+  { id: 'lucky', label: 'Lucky', emoji: '🍀' },
+  { id: 'trocas', label: 'Trocas', emoji: '🔁' },
+  { id: 'comandos', label: 'Comandos', emoji: '📖' },
+];
+
+/**
+ * Chance da raridade mais alta (última da configuração) considerando um multiplicador de Lucky.
+ */
+function rarestChanceAtLuck(luck) {
+  const rarest = RARITY_CONFIGS[RARITY_CONFIGS.length - 1];
+  const totalWeight = RARITY_CONFIGS.reduce(
+    (sum, config) => sum + (config.luckAffected ? config.tierWeight * luck : config.tierWeight),
+    0
+  );
+  const rarestWeight = rarest.luckAffected ? rarest.tierWeight * luck : rarest.tierWeight;
+
+  return Number(((rarestWeight / totalWeight) * 100).toFixed(2));
+}
+
+/**
+ * Monta os campos com a distribuição de raridades e as animatronics de cada uma.
+ */
+function buildRarityOverviewFields() {
+  const totalWeight = RARITY_CONFIGS.reduce((sum, config) => sum + config.tierWeight, 0);
+
+  return RARITY_CONFIGS.map((config) => {
+    const items = animatronicsPool.filter((item) => item.rarity === config.label);
+    if (items.length === 0) {
+      return null;
+    }
+
+    const percent = Number(((config.tierWeight / totalWeight) * 100).toFixed(1));
+    const perItem = Number(((config.tierWeight / items.length / totalWeight) * 100).toFixed(2));
+
+    return {
+      name: `${config.label} • ${percent}% dos giros`,
+      value: [
+        `**${items.length}** animatronic(s) • **${perItem}%** de chance cada uma`,
+        items.map((item) => item.name).join(' • '),
+      ].join('\n'),
+    };
+  }).filter(Boolean);
+}
+
+/**
+ * Conteúdo textual de cada seção da interface de /sobre.
+ */
+function getAboutContent(sectionId) {
+  const totalAnimatronics = animatronicsPool.length;
+  const totalRarities = getAvailableRarities(animatronicsPool).length;
+  const totalCosmeticLuck = roundLuck(
+    cosmeticsPool.reduce((sum, cosmetic) => sum + cosmetic.luckBonus, 0)
+  );
+
+  if (sectionId === 'raridades') {
+    return {
+      title: '🎨 Raridades',
+      description: [
+        `O catálogo reúne **${totalAnimatronics} animatronics** em **${totalRarities} raridades**.`,
+        'Cada raridade tem um peso fixo no sorteio, dividido igualmente entre as animatronics dela.',
+        'O Lucky **não** altera o peso de Comum: ele multiplica Incomum e Raro, então a chance relativa de Comum cai conforme a sorte sobe.',
+      ].join('\n'),
+      fields: buildRarityOverviewFields(),
+    };
+  }
+
+  if (sectionId === 'lucky') {
+    const rareChances = [1, 2, 5]
+      .map((luck) => `**${luck}x → ${rarestChanceAtLuck(luck)}%**`)
+      .join(' • ');
+
+    return {
+      title: '🍀 Sistema de Lucky',
+      description:
+        'O Lucky é o multiplicador de sorte aplicado em cada giro. Ele vem de três fontes que se somam: o ciclo de giros, os cosméticos permanentes e os Lucky Rolls das trocas.',
+      fields: [
+        {
+          name: `Ciclo de ${LUCKY_INTERVAL} giros`,
+          value: `Todo **${LUCKY_INTERVAL}º giro** sai com **${BONUS_LUCK}x Lucky** e depois o contador volta ao normal. O rodapé do \`/roll\` mostra a posição atual, como \`Giro 3/${LUCKY_INTERVAL}\`.`,
+        },
+        {
+          name: 'Como o multiplicador age',
+          value: `Ele multiplica o peso de **Incomum** e **Raro**. Chance da raridade mais rara por giro: ${rareChances}.`,
+        },
+        {
+          name: 'Fontes de sorte',
+          value: [
+            `🎟️ **Ciclo:** ${BONUS_LUCK}x a cada ${LUCKY_INTERVAL} giros`,
+            `🩷 **Cosméticos:** bônus permanente que se acumula${totalCosmeticLuck > 0 ? ` (até +${totalCosmeticLuck}x hoje)` : ''}`,
+            '🍀 **Lucky Rolls:** giros garantidos de 1.5x a 5x comprados em `/trade`',
+          ].join('\n'),
+        },
+        {
+          name: 'Lucky Rolls guardados',
+          value:
+            'São consumidos automaticamente no `/roll` e só quando o multiplicador deles é **maior** que o do ciclo — assim o bônus do 10º giro nunca é desperdiçado.',
+        },
+      ],
+    };
+  }
+
+  if (sectionId === 'trocas') {
+    return {
+      title: '🔁 Trocas',
+      description:
+        'O `/trade` transforma cópias repetidas em pontos e os pontos em melhorias de sorte. Você **sempre mantém 1 cópia** de cada animatronic: só as duplicatas podem ser entregues.',
+      fields: [
+        {
+          name: 'Valor por cópia entregue',
+          value: getRarityTradeValues()
+            .map((entry) => `**${entry.rarity}** — ${entry.value} pt${entry.value > 1 ? 's' : ''}`)
+            .join('\n'),
+        },
+        {
+          name: 'Cosméticos (Lucky permanente)',
+          value: [
+            ...(cosmeticsPool.length > 0
+              ? cosmeticsPool.map(
+                  (cosmetic) => `🩷 **${cosmetic.name}** — +${cosmetic.luckBonus}x por **${cosmetic.cost} pts**`
+                )
+              : ['*Nenhum cosmético disponível no momento.*']),
+            'O bônus de cada cosmético comprado se soma para sempre.',
+          ].join('\n'),
+        },
+        {
+          name: 'Lucky Rolls',
+          value: TRADE_OFFERS.map(
+            (offer) =>
+              `${offer.rolls}x Lucky Roll ${offer.luck}x — **${offer.cost} pts**`
+          ).join('\n'),
+        },
+      ],
+    };
+  }
+
+  if (sectionId === 'comandos') {
+    return {
+      title: '📖 Comandos',
+      description: 'Cada comando e o que ele faz no dia a dia.',
+      fields: [
+        {
+          name: '/roll',
+          value:
+            'Sorteia uma animatronic e registra na sua coleção. Mostra raridade, chance, Lucky aplicado e o progresso do ciclo, com botão de rolar novamente.',
+        },
+        {
+          name: '/lista',
+          value:
+            'Catálogo completo com filtro por raridade e por possuídas/faltantes, barra de progresso e paginação.',
+        },
+        {
+          name: '/summon',
+          value:
+            'Escolhe uma animatronic da sua coleção e a exibe no chat, mostrando raridade e quantas cópias você tem.',
+        },
+        {
+          name: '/trade',
+          value:
+            'Central de trocas: entrega cópias repetidas, compra cosméticos de Lucky permanente e Lucky Rolls.',
+        },
+        {
+          name: '/sobre',
+          value: 'Esta página — explica raridades, Lucky, trocas e comandos.',
+        },
+      ],
+    };
+  }
+
+  return {
+    title: 'ℹ️ Sobre o FNIA RNG',
+    description: [
+      '**FNIA RNG** é um bot de **sorteio e coleção** inspirado em *Five Nights in Anime*.',
+      'Cada `/roll` sorteia uma animatronic do catálogo: você acumula cópias, completa a coleção e transforma as duplicatas em vantagens de sorte.',
+    ].join('\n'),
+    fields: [
+      {
+        name: '🎯 O objetivo',
+        value: `Coletar as **${totalAnimatronics} animatronics** distribuídas em **${totalRarities} raridades**. A coleção é individual e guarda quantas cópias você tem de cada uma.`,
+      },
+      {
+        name: '🎲 O ciclo de jogo',
+        value: [
+          '**1.** `/roll` sorteia e registra na coleção',
+          '**2.** `/lista` mostra o catálogo e o que ainda falta',
+          '**3.** `/summon` exibe publicamente uma que você já tem',
+          '**4.** `/trade` troca as duplicatas por sorte',
+        ].join('\n'),
+      },
+      {
+        name: '🍀 Sorte é progressão',
+        value: `A cada **${LUCKY_INTERVAL} giros** o sorteio vem com **${BONUS_LUCK}x Lucky**, e dá para empilhar mais sorte com cosméticos permanentes e Lucky Rolls comprados em \`/trade\`.`,
+      },
+    ],
+  };
+}
+
+/**
+ * Monta a interface navegável de /sobre.
+ */
+function buildAboutResponse(sectionId = 'geral') {
+  const section = ABOUT_SECTIONS.find((entry) => entry.id === sectionId) ?? ABOUT_SECTIONS[0];
+  const content = getAboutContent(section.id);
+
+  const embed = new EmbedBuilder()
+    .setTitle(content.title)
+    .setColor(ABOUT_EMBED_COLOR)
+    .setDescription(content.description)
+    .addFields(...content.fields)
+    .setFooter({
+      text: `FNIA RNG • Seção ${ABOUT_SECTIONS.indexOf(section) + 1}/${ABOUT_SECTIONS.length} • Use os botões para navegar`,
+    });
+
+  const payload = {
+    embeds: [embed],
+    components: [
+      new ActionRowBuilder().addComponents(
+        ABOUT_SECTIONS.map((entry) =>
+          new ButtonBuilder()
+            .setCustomId(`${ABOUT_NAV_PREFIX}|${entry.id}`)
+            .setLabel(entry.label)
+            .setEmoji(entry.emoji)
+            .setStyle(entry.id === section.id ? ButtonStyle.Primary : ButtonStyle.Secondary)
+        )
+      ),
+    ],
+  };
+
+  if (section.id === 'geral' && infoImage) {
+    embed.setImage(`attachment://${infoImage.attachmentName}`);
+    payload.files = [
+      new AttachmentBuilder(infoImage.filePath, {
+        name: infoImage.attachmentName,
+      }),
+    ];
+  }
+
+  return payload;
+}
+
+async function handleAboutCommand(interaction) {
+  await interaction.reply(buildAboutResponse());
+}
+
+async function handleAboutComponent(interaction) {
+  const [, sectionId] = interaction.customId.split('|');
+  await interaction.update(buildAboutResponse(sectionId));
+}
+
 async function handleSummonCommand(interaction) {
   const view = getSummonView(interaction.user.id, animatronicsPool, userCollections);
   if (view.totalOwnedOverall === 0) {
@@ -941,7 +1214,7 @@ client.once(Events.ClientReady, async (readyClient) => {
   for (const guild of readyClient.guilds.cache.values()) {
     try {
       await registerGuildCommands(guild);
-      console.log(`Comandos /roll, /lista, /summon e /trade registrados no servidor: ${guild.name}`);
+      console.log(`Comandos /roll, /lista, /summon, /trade e /sobre registrados no servidor: ${guild.name}`);
     } catch (error) {
       console.error(`Falha ao registrar comandos em ${guild.name}:`, error);
     }
@@ -951,7 +1224,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 client.on(Events.GuildCreate, async (guild) => {
   try {
     await registerGuildCommands(guild);
-    console.log(`Comandos /roll, /lista, /summon e /trade registrados no novo servidor: ${guild.name}`);
+    console.log(`Comandos /roll, /lista, /summon, /trade e /sobre registrados no novo servidor: ${guild.name}`);
   } catch (error) {
     console.error(`Falha ao registrar comandos em ${guild.name}:`, error);
   }
@@ -979,6 +1252,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await handleTradeCommand(interaction);
         return;
       }
+
+      if (interaction.commandName === 'sobre') {
+        await handleAboutCommand(interaction);
+        return;
+      }
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('sobre_')) {
+      await handleAboutComponent(interaction);
+      return;
     }
 
     if (interaction.isButton() && interaction.customId === REROLL_BUTTON_ID) {
