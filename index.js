@@ -14,16 +14,28 @@ const {
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
 } = require('discord.js');
-const { getAvailableRarities, getCatalogView, loadAnimatronics, rollForUser } = require('./rng');
+const {
+  getAvailableRarities,
+  getCatalogView,
+  getSummonView,
+  getSummonableItem,
+  loadAnimatronics,
+  rollForUser,
+} = require('./rng');
 
 const REROLL_BUTTON_ID = 'rng_reroll';
 const LISTA_RARITY_PREFIX = 'lista_rarity';
 const LISTA_FILTER_PREFIX = 'lista_filter';
 const LISTA_NAV_PREFIX = 'lista_nav';
 const LISTA_PAGE_PREFIX = 'lista_page';
+const SUMMON_RARITY_PREFIX = 'summon_rarity';
+const SUMMON_NAV_PREFIX = 'summon_nav';
+const SUMMON_PAGE_PREFIX = 'summon_page';
+const SUMMON_CAST_PREFIX = 'summon_cast';
 
 const LUCKY_EMBED_COLOR = 0xf1c40f;
 const LIST_EMBED_COLOR = 0x5865f2;
+const SUMMON_PICKER_COLOR = 0x9b59b6;
 
 const FILTER_LABELS = {
   all: 'Disponíveis',
@@ -54,7 +66,11 @@ const listCommand = new SlashCommandBuilder()
   .setName('lista')
   .setDescription('Mostra as animatronics disponíveis, as que você possui e as que faltam.');
 
-const commandsPayload = [rollCommand.toJSON(), listCommand.toJSON()];
+const summonCommand = new SlashCommandBuilder()
+  .setName('summon')
+  .setDescription('Abre uma interface para navegar por raridades e exibir uma animatronic sua!');
+
+const commandsPayload = [rollCommand.toJSON(), listCommand.toJSON(), summonCommand.toJSON()];
 
 /**
  * Monta o texto do rodapé indicando o progresso até o próximo giro 2x Lucky.
@@ -155,6 +171,58 @@ function formatCatalogLines(view) {
 }
 
 /**
+ * Monta o menu de seleção de raridades compartilhado entre /lista e /summon.
+ */
+function buildRaritySelectRow(customId, selectedRarity, allOptionDescription, raritySummaries, formatDesc) {
+  const options = [
+    new StringSelectMenuOptionBuilder()
+      .setLabel('Todas as raridades')
+      .setDescription(allOptionDescription)
+      .setValue('all')
+      .setDefault(selectedRarity === 'all'),
+    ...raritySummaries.map((summary) =>
+      new StringSelectMenuOptionBuilder()
+        .setLabel(summary.rarity)
+        .setDescription(formatDesc(summary))
+        .setValue(summary.rarity)
+        .setDefault(selectedRarity === summary.rarity)
+    ),
+  ];
+
+  return new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId(customId)
+      .setPlaceholder('Selecione uma raridade')
+      .addOptions(options)
+  );
+}
+
+/**
+ * Monta a fileira de botões de navegação esquerda/direita compartilhada entre /lista e /summon.
+ */
+function buildPaginationRow(prevCustomId, pageCustomId, nextCustomId, page, totalPages) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(prevCustomId)
+      .setLabel('Anterior')
+      .setEmoji('◀️')
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(page <= 0),
+    new ButtonBuilder()
+      .setCustomId(pageCustomId)
+      .setLabel(`${page + 1} / ${totalPages}`)
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(true),
+    new ButtonBuilder()
+      .setCustomId(nextCustomId)
+      .setLabel('Próxima')
+      .setEmoji('▶️')
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(page >= totalPages - 1)
+  );
+}
+
+/**
  * Monta a interface interativa de /lista com seleção de raridade, filtros e navegação esquerda/direita.
  */
 function buildListResponse(user, state = {}) {
@@ -184,26 +252,12 @@ function buildListResponse(user, state = {}) {
       text: `${user.username} • Página ${view.page + 1}/${view.totalPages} • Mostrando ${rangeStart}–${rangeEnd} de ${view.totalItems} • Apenas nome e raridade`,
     });
 
-  const rarityOptions = [
-    new StringSelectMenuOptionBuilder()
-      .setLabel('Todas as raridades')
-      .setDescription(`${view.counts.overallOwned}/${view.counts.overallTotal} coletadas`)
-      .setValue('all')
-      .setDefault(view.rarity === 'all'),
-    ...view.raritySummaries.map((summary) =>
-      new StringSelectMenuOptionBuilder()
-        .setLabel(summary.rarity)
-        .setDescription(`${summary.owned}/${summary.total} coletadas`)
-        .setValue(summary.rarity)
-        .setDefault(view.rarity === summary.rarity)
-    ),
-  ];
-
-  const rarityRow = new ActionRowBuilder().addComponents(
-    new StringSelectMenuBuilder()
-      .setCustomId(`${LISTA_RARITY_PREFIX}|${user.id}|${view.filter}`)
-      .setPlaceholder('Selecione uma raridade')
-      .addOptions(rarityOptions)
+  const rarityRow = buildRaritySelectRow(
+    `${LISTA_RARITY_PREFIX}|${user.id}|${view.filter}`,
+    view.rarity,
+    `${view.counts.overallOwned}/${view.counts.overallTotal} coletadas`,
+    view.raritySummaries,
+    (summary) => `${summary.owned}/${summary.total} coletadas`
   );
 
   const filterRow = new ActionRowBuilder().addComponents(
@@ -224,31 +278,15 @@ function buildListResponse(user, state = {}) {
       .setStyle(view.filter === 'missing' ? ButtonStyle.Primary : ButtonStyle.Secondary)
   );
 
-  const navRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(
-        `${LISTA_NAV_PREFIX}|${user.id}|${view.rarity}|${view.filter}|prev|${Math.max(0, view.page - 1)}`
-      )
-      .setLabel('Anterior')
-      .setEmoji('◀️')
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(view.page <= 0),
-    new ButtonBuilder()
-      .setCustomId(`${LISTA_PAGE_PREFIX}|${user.id}`)
-      .setLabel(`${view.page + 1} / ${view.totalPages}`)
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(true),
-    new ButtonBuilder()
-      .setCustomId(
-        `${LISTA_NAV_PREFIX}|${user.id}|${view.rarity}|${view.filter}|next|${Math.min(
-          view.totalPages - 1,
-          view.page + 1
-        )}`
-      )
-      .setLabel('Próxima')
-      .setEmoji('▶️')
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(view.page >= view.totalPages - 1)
+  const navRow = buildPaginationRow(
+    `${LISTA_NAV_PREFIX}|${user.id}|${view.rarity}|${view.filter}|prev|${Math.max(0, view.page - 1)}`,
+    `${LISTA_PAGE_PREFIX}|${user.id}`,
+    `${LISTA_NAV_PREFIX}|${user.id}|${view.rarity}|${view.filter}|next|${Math.min(
+      view.totalPages - 1,
+      view.page + 1
+    )}`,
+    view.page,
+    view.totalPages
   );
 
   return {
@@ -257,8 +295,174 @@ function buildListResponse(user, state = {}) {
   };
 }
 
+/**
+ * Monta a interface interativa de /summon para navegar por raridades e escolher qual sumonar.
+ */
+function buildSummonInterfaceResponse(user, state = {}) {
+  const view = getSummonView(user.id, animatronicsPool, userCollections, state);
+  const rarityLabel = view.rarity === 'all' ? 'Todas' : view.rarity;
+
+  const lines =
+    view.items.length > 0
+      ? view.items.map(
+          (item) => `🌟 **${item.name}** — \`${item.rarity}\` *(Na coleção: ${item.count}x)*`
+        )
+      : [
+          `*Você ainda não possui nenhuma animatronic da raridade **${rarityLabel}**. Use \`/roll\` para tentar pegá-la!*`,
+        ];
+
+  const embed = new EmbedBuilder()
+    .setTitle('🌟 Invocar Animatronic')
+    .setColor(SUMMON_PICKER_COLOR)
+    .setDescription(
+      [
+        `Raridade: **${rarityLabel}** • Disponíveis para invocar: **${view.totalItems}**`,
+        '',
+        ...lines,
+      ].join('\n')
+    )
+    .setFooter({
+      text: `${user.username} • Página ${view.page + 1}/${view.totalPages} • Clique em uma animatronic abaixo para exibir no chat`,
+    });
+
+  const rarityRow = buildRaritySelectRow(
+    `${SUMMON_RARITY_PREFIX}|${user.id}`,
+    view.rarity,
+    `${view.totalOwnedOverall} possuídas no total`,
+    view.raritySummaries,
+    (summary) => `${summary.owned} possuídas`
+  );
+
+  const components = [rarityRow];
+
+  if (view.items.length > 0) {
+    const summonButtonsRow = new ActionRowBuilder().addComponents(
+      view.items.map((item) =>
+        new ButtonBuilder()
+          .setCustomId(`${SUMMON_CAST_PREFIX}|${user.id}|${item.poolIndex}`)
+          .setLabel(item.name)
+          .setEmoji('🌟')
+          .setStyle(item.rarity === 'Incomum' ? ButtonStyle.Success : ButtonStyle.Primary)
+      )
+    );
+    components.push(summonButtonsRow);
+  }
+
+  const navRow = buildPaginationRow(
+    `${SUMMON_NAV_PREFIX}|${user.id}|${view.rarity}|prev|${Math.max(0, view.page - 1)}`,
+    `${SUMMON_PAGE_PREFIX}|${user.id}`,
+    `${SUMMON_NAV_PREFIX}|${user.id}|${view.rarity}|next|${Math.min(
+      view.totalPages - 1,
+      view.page + 1
+    )}`,
+    view.page,
+    view.totalPages
+  );
+  components.push(navRow);
+
+  return {
+    embeds: [embed],
+    components,
+  };
+}
+
+/**
+ * Monta a mensagem pública de exibição (Summon) de uma animatronic possuída.
+ */
+function buildSummonResponse(user, item) {
+  const attachment = new AttachmentBuilder(item.filePath, {
+    name: item.attachmentName,
+  });
+
+  const embed = new EmbedBuilder()
+    .setAuthor({
+      name: `${user.username} invocou uma animatronic!`,
+      iconURL: user.displayAvatarURL(),
+    })
+    .setTitle(`🌟 ${item.name}`)
+    .setColor(item.color)
+    .addFields(
+      { name: 'Raridade', value: item.rarity, inline: true },
+      { name: 'Na coleção', value: `${item.count}x`, inline: true }
+    )
+    .setImage(`attachment://${item.attachmentName}`)
+    .setFooter({ text: 'Exibição de coleção • Use /summon para mostrar as suas!' })
+    .setTimestamp();
+
+  return {
+    embeds: [embed],
+    files: [attachment],
+  };
+}
+
 async function registerGuildCommands(guild) {
   await guild.commands.set(commandsPayload);
+}
+
+async function handleSummonCommand(interaction) {
+  const view = getSummonView(interaction.user.id, animatronicsPool, userCollections);
+  if (view.totalOwnedOverall === 0) {
+    await interaction.reply({
+      content: 'Você ainda não possui nenhuma animatronic para sumonar. Use `/roll` para começar!',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  await interaction.reply({
+    ...buildSummonInterfaceResponse(interaction.user),
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
+async function handleSummonComponent(interaction) {
+  const [prefix, ownerId, arg1, , arg3] = interaction.customId.split('|');
+
+  if (interaction.user.id !== ownerId) {
+    await interaction.reply({
+      content: 'Apenas quem abriu este menu pode interagir com ele. Use `/summon` para abrir o seu!',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (prefix === SUMMON_RARITY_PREFIX && interaction.isStringSelectMenu()) {
+    await interaction.update(
+      buildSummonInterfaceResponse(interaction.user, {
+        rarity: interaction.values[0],
+        page: 0,
+      })
+    );
+    return;
+  }
+
+  if (prefix === SUMMON_NAV_PREFIX && interaction.isButton()) {
+    await interaction.update(
+      buildSummonInterfaceResponse(interaction.user, {
+        rarity: arg1,
+        page: Number.parseInt(arg3, 10) || 0,
+      })
+    );
+    return;
+  }
+
+  if (prefix === SUMMON_CAST_PREFIX && interaction.isButton()) {
+    const poolIndex = Number.parseInt(arg1, 10);
+    const candidate = Number.isInteger(poolIndex) ? animatronicsPool[poolIndex] : null;
+    const item = candidate
+      ? getSummonableItem(interaction.user.id, candidate.id, animatronicsPool, userCollections)
+      : null;
+
+    if (!item) {
+      await interaction.reply({
+        content: 'Essa animatronic não está disponível na sua coleção atual. Use `/roll` para obtê-la!',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    await interaction.reply(buildSummonResponse(interaction.user, item));
+  }
 }
 
 async function handleListaComponent(interaction) {
@@ -315,7 +519,7 @@ client.once(Events.ClientReady, async (readyClient) => {
   for (const guild of readyClient.guilds.cache.values()) {
     try {
       await registerGuildCommands(guild);
-      console.log(`Comandos /roll e /lista registrados no servidor: ${guild.name}`);
+      console.log(`Comandos /roll, /lista e /summon registrados no servidor: ${guild.name}`);
     } catch (error) {
       console.error(`Falha ao registrar comandos em ${guild.name}:`, error);
     }
@@ -325,7 +529,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 client.on(Events.GuildCreate, async (guild) => {
   try {
     await registerGuildCommands(guild);
-    console.log(`Comandos /roll e /lista registrados no novo servidor: ${guild.name}`);
+    console.log(`Comandos /roll, /lista e /summon registrados no novo servidor: ${guild.name}`);
   } catch (error) {
     console.error(`Falha ao registrar comandos em ${guild.name}:`, error);
   }
@@ -343,10 +547,23 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await interaction.reply(buildListResponse(interaction.user));
         return;
       }
+
+      if (interaction.commandName === 'summon') {
+        await handleSummonCommand(interaction);
+        return;
+      }
     }
 
     if (interaction.isButton() && interaction.customId === REROLL_BUTTON_ID) {
       await interaction.reply(buildRollResponse(interaction.user));
+      return;
+    }
+
+    if (
+      (interaction.isButton() || interaction.isStringSelectMenu()) &&
+      interaction.customId.startsWith('summon_')
+    ) {
+      await handleSummonComponent(interaction);
       return;
     }
 

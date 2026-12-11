@@ -310,6 +310,95 @@ function getCatalogView(userId, pool, userCollections, options = {}) {
   };
 }
 
+/**
+ * Retorna todas as animatronics que o usuário já coletou, opcionalmente filtradas por raridade.
+ */
+function getOwnedAnimatronics(userId, pool, userCollections, rarity = 'all') {
+  const userCollection = userCollections?.get(userId);
+  if (!userCollection || userCollection.size === 0) {
+    return [];
+  }
+
+  return pool
+    .filter((item) => rarity === 'all' || item.rarity === rarity)
+    .map((item) => {
+      const count = userCollection.get(item.id) ?? 0;
+      if (count <= 0) {
+        return null;
+      }
+      return {
+        ...item,
+        count,
+      };
+    })
+    .filter(Boolean);
+}
+
+/**
+ * Busca uma animatronic específica apenas entre as que o usuário possui.
+ */
+function getSummonableItem(userId, idOrName, pool, userCollections) {
+  if (!idOrName) {
+    return null;
+  }
+
+  const normalizedQuery = String(idOrName).trim().toLowerCase();
+  const owned = getOwnedAnimatronics(userId, pool, userCollections);
+
+  return (
+    owned.find((item) => item.id.toLowerCase() === normalizedQuery) ??
+    owned.find((item) => item.name.toLowerCase() === normalizedQuery) ??
+    null
+  );
+}
+
+/**
+ * Filtra e pagina as animatronics possuídas pelo usuário para a interface de /summon.
+ */
+function getSummonView(userId, pool, userCollections, options = {}) {
+  const {
+    rarity = 'all',
+    page = 0,
+    pageSize = DEFAULT_PAGE_SIZE,
+  } = options;
+
+  const availableRarities = getAvailableRarities(pool);
+  const normalizedRarity = availableRarities.includes(rarity) ? rarity : 'all';
+  const poolIndexById = new Map(pool.map((item, index) => [item.id, index]));
+
+  const allOwned = getOwnedAnimatronics(userId, pool, userCollections, 'all');
+  const ownedInRarity =
+    normalizedRarity === 'all'
+      ? allOwned
+      : allOwned.filter((item) => item.rarity === normalizedRarity);
+
+  const totalItems = ownedInRarity.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const currentPage = Math.min(Math.max(0, page), totalPages - 1);
+  const startIndex = currentPage * pageSize;
+  const items = ownedInRarity.slice(startIndex, startIndex + pageSize).map((item) => ({
+    ...item,
+    poolIndex: poolIndexById.get(item.id),
+  }));
+
+  const raritySummaries = availableRarities.map((rarityName) => ({
+    rarity: rarityName,
+    owned: allOwned.filter((item) => item.rarity === rarityName).length,
+  }));
+
+  return {
+    rarity: normalizedRarity,
+    items,
+    page: currentPage,
+    totalPages,
+    pageSize,
+    totalItems,
+    startIndex,
+    totalOwnedOverall: allOwned.length,
+    raritySummaries,
+  };
+}
+
 module.exports = {
   BONUS_LUCK,
   BASE_LUCK,
@@ -322,6 +411,9 @@ module.exports = {
   getAvailableRarities,
   getCatalogView,
   getLuckState,
+  getOwnedAnimatronics,
+  getSummonView,
+  getSummonableItem,
   loadAnimatronics,
   loadCommonAnimatronics,
   recordUserRoll,

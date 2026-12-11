@@ -7,6 +7,9 @@ const {
   getAvailableRarities,
   getCatalogView,
   getLuckState,
+  getOwnedAnimatronics,
+  getSummonView,
+  getSummonableItem,
   loadAnimatronics,
   loadCommonAnimatronics,
   rollAnimatronic,
@@ -185,4 +188,78 @@ test('getCatalogView filtra disponíveis, possuídas e faltantes por raridade e 
     uncommonMissing.items.map((item) => item.name),
     ['Golden Freddy (FNIA 1)', 'Spring Bonnie (FNIA 1)']
   );
+});
+
+test('getOwnedAnimatronics e getSummonableItem permitem sumonar apenas animatronics possuídas', () => {
+  const pool = loadAnimatronics();
+  const userRollCounts = new Map();
+  const userCollections = new Map();
+
+  assert.deepEqual(getOwnedAnimatronics('user-a', pool, userCollections), []);
+  assert.equal(getSummonableItem('user-a', 'Bonnie (FNIA 1)', pool, userCollections), null);
+
+  rollForUser('user-a', pool, userRollCounts, () => 0, userCollections);
+  rollForUser('user-a', pool, userRollCounts, () => 0, userCollections);
+  rollForUser('user-a', pool, userRollCounts, () => 0.99, userCollections);
+
+  const allOwned = getOwnedAnimatronics('user-a', pool, userCollections);
+  assert.equal(allOwned.length, 2);
+  assert.equal(allOwned[0].name, 'Bonnie (FNIA 1)');
+  assert.equal(allOwned[0].count, 2);
+
+  const uncommonOwned = getOwnedAnimatronics('user-a', pool, userCollections, 'Incomum');
+  assert.equal(uncommonOwned.length, 1);
+  assert.equal(uncommonOwned[0].name, 'Puppet (FNIA 2)');
+
+  const byName = getSummonableItem('user-a', 'bonnie (fnia 1)', pool, userCollections);
+  assert.equal(byName.name, 'Bonnie (FNIA 1)');
+  assert.equal(byName.count, 2);
+
+  const byId = getSummonableItem('user-a', uncommonOwned[0].id, pool, userCollections);
+  assert.equal(byId.name, 'Puppet (FNIA 2)');
+
+  assert.equal(getSummonableItem('user-a', 'Chica (FNIA 1)', pool, userCollections), null);
+  assert.equal(getSummonableItem('user-b', 'Bonnie (FNIA 1)', pool, userCollections), null);
+});
+
+test('getSummonView navega entre raridades e pagina os itens possuídos com poolIndex válido', () => {
+  const pool = loadAnimatronics();
+  const userRollCounts = new Map();
+  const userCollections = new Map();
+
+  // Dá 4 itens distintos para user-a (3 Comum + 1 Incomum) para testar paginação
+  rollForUser('user-a', pool, userRollCounts, () => 0, userCollections); // Bonnie (Comum)
+  rollForUser('user-a', pool, userRollCounts, () => 0.2, userCollections); // Chica (Comum)
+  rollForUser('user-a', pool, userRollCounts, () => 0.35, userCollections); // Foxy (Comum)
+  rollForUser('user-a', pool, userRollCounts, () => 0.99, userCollections); // Puppet (Incomum)
+
+  const allPage1 = getSummonView('user-a', pool, userCollections, {
+    rarity: 'all',
+    page: 0,
+    pageSize: 3,
+  });
+  assert.equal(allPage1.totalOwnedOverall, 4);
+  assert.equal(allPage1.totalPages, 2);
+  assert.equal(allPage1.items.length, 3);
+  assert.deepEqual(allPage1.raritySummaries, [
+    { rarity: 'Comum', owned: 3 },
+    { rarity: 'Incomum', owned: 1 },
+  ]);
+
+  const allPage2 = getSummonView('user-a', pool, userCollections, {
+    rarity: 'all',
+    page: 1,
+    pageSize: 3,
+  });
+  assert.equal(allPage2.items.length, 1);
+  assert.equal(allPage2.items[0].name, 'Puppet (FNIA 2)');
+  assert.equal(pool[allPage2.items[0].poolIndex].id, allPage2.items[0].id);
+
+  const uncommonOnly = getSummonView('user-a', pool, userCollections, {
+    rarity: 'Incomum',
+    page: 0,
+    pageSize: 3,
+  });
+  assert.equal(uncommonOnly.totalItems, 1);
+  assert.equal(uncommonOnly.items[0].name, 'Puppet (FNIA 2)');
 });
