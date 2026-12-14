@@ -696,8 +696,8 @@ test('loadInfoImage encontra a imagem de apresentação de Icon_Info', () => {
   const image = loadInfoImage();
   assert.equal(Boolean(image), true);
   assert.equal(fs.existsSync(image.filePath), true);
-  assert.equal(image.filePath.endsWith('Info_Image.jpg'), true);
-  assert.equal(image.attachmentName, 'Info_Image.jpg');
+  assert.equal(image.filePath.endsWith('Info_Icon.jpg'), true);
+  assert.equal(image.attachmentName, 'Info_Icon.jpg');
 
   assert.equal(loadInfoImage('c:/pasta/inexistente'), null);
 });
